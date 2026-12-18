@@ -7,7 +7,7 @@
 # Input:  data/  (raw downloads, see README.md)
 # Output: data/clean/, weights/, output/tables/, output/figures/
 # Requires R >= 4.3 with MASS, numDeriv, jsonlite, readxl, plm, ggplot2, sf.
-# Runs in about 45 minutes on two cores (bootstrap and Monte Carlo steps).
+# Runs in about 75 minutes on two cores (bootstrap and Monte Carlo steps).
 # =============================================================================
 a <- commandArgs(FALSE); f <- sub("--file=", "", a[grep("--file=", a)])
 root <- if (length(f)) normalizePath(dirname(f)) else getwd()
@@ -1374,6 +1374,88 @@ out <- do.call(rbind, lapply(names(specs), function(nm) {
              row.names = NULL)
 }))
 print(out); write.csv(out, file.path(od, "R_T6f_ecm_check.csv"), row.names = FALSE)
+}))
+
+# ============================== 15. Size of the bootstrap Westerlund tests under no cointegration (Table 3 note) ==============================
+section("15. Size of the bootstrap Westerlund tests under no cointegration (Table 3 note)", local({
+# =============================================================================
+# 22_revision_westerlund_size.R — size of the bootstrap Westerlund tests
+#   Checks the procedure of script 19 by simulation under the null of no
+#   cointegration. Each simulated panel cumulates circular moving blocks of
+#   three years of the observed growth rates, drawn independently for Δy and
+#   for (Δk, Δl, Δe): whole years are moved, so cross-country correlation and
+#   short-run serial correlation are kept, and y and x are unrelated in the
+#   long run. On each panel the full procedure is run (AIC lag choice where
+#   used, sieve bootstrap with 199 draws), and the share of p-values at or
+#   below 0.05 and 0.10 is the empirical size.
+# =============================================================================
+ids <- jsonlite::fromJSON(file.path(root, "data/clean/sample_config.json"))$ids$A18
+d <- read.csv(file.path(root, "data/clean/panel_A18_rev.csv"))
+d <- panel_sort(d[d$year >= 1990 & d$year <= 2024, ], ids); N <- length(ids); Tt <- 35
+xv <- c("k", "l", "e")
+L <- lapply(c(y = "y", k = "k", l = "l", e = "e"), function(v) matrix(d[[v]], N, Tt))
+D <- lapply(L, function(m) m[, -1] - m[, -Tt])
+
+lag_m <- function(m, j) if (j == 0) m else cbind(matrix(NA, nrow(m), j), m[, 1:(ncol(m) - j), drop = FALSE])
+lead_m <- function(m, j) if (j == 0) m else cbind(m[, (j + 1):ncol(m), drop = FALSE], matrix(NA, nrow(m), j))
+shift <- function(m, j) if (j >= 0) lag_m(m, j) else lead_m(m, -j)
+lrv <- function(u, M) { u <- u - mean(u); n <- length(u); g0 <- sum(u^2) / n
+  g0 + 2 * sum(sapply(seq_len(M), function(j) (1 - j / (M + 1)) * sum(u[-(1:j)] * u[1:(n - j)]) / n)) }
+unit_design <- function(i, Y, Xs, sp, ecm = TRUE) {
+  dY <- Y - lag_m(Y, 1); dX <- lapply(Xs, function(m) m - lag_m(m, 1))
+  Z <- cbind(1, if (ecm) cbind(lag_m(Y, 1)[i, ], sapply(Xs, function(m) lag_m(m, 1)[i, ])),
+             if (sp[1] > 0) sapply(seq_len(sp[1]), function(j) lag_m(dY, j)[i, ]),
+             do.call(cbind, lapply(dX, function(m) sapply(c(0:sp[2], -seq_len(sp[3])), function(j) shift(m, j)[i, ]))))
+  list(y = dY[i, ], Z = Z)
+}
+west_stats <- function(Y, Xs, spec) {
+  M <- floor(4 * (ncol(Y) / 100)^(2 / 9))
+  colMeans(t(sapply(seq_len(nrow(Y)), function(i) {
+    u <- unit_design(i, Y, Xs, spec[i, ]); ok <- complete.cases(cbind(u$y, u$Z)); y <- u$y[ok]; Z <- u$Z[ok, ]
+    fit <- lm.fit(Z, y); e <- fit$residuals; s2 <- sum(e^2) / (length(y) - ncol(Z))
+    V <- s2 * chol2inv(qr.R(fit$qr)); a <- fit$coefficients[2]
+    c(Gt = a / sqrt(V[2, 2]), Ga = length(y) * a / (sqrt(lrv(e, M)) / sqrt(lrv(y, M))))
+  })))
+}
+aic_spec <- function(Y, Xs) {
+  grid <- expand.grid(p = 0:1, q = 0:1, ld = 0:1)
+  t(sapply(seq_len(nrow(Y)), function(i) { keep <- 4:(ncol(Y) - 1)
+    aic <- apply(grid, 1, function(sp) { u <- unit_design(i, Y, Xs, sp); e <- lm.fit(u$Z[keep, ], u$y[keep])$residuals
+      length(keep) * log(sum(e^2) / length(keep)) + 2 * ncol(u$Z) })
+    unlist(grid[which.min(aic), ]) }))
+}
+west_p <- function(Y, Xs, spec, B) {                            # same algorithm as script 19, data as arguments
+  obs <- west_stats(Y, Xs, spec); dX <- lapply(Xs, function(m) m - lag_m(m, 1))
+  fits <- lapply(seq_len(N), function(i) {
+    u <- unit_design(i, Y, Xs, spec[i, ], ecm = FALSE); ok <- complete.cases(cbind(u$y, u$Z))
+    f <- lm.fit(u$Z[ok, , drop = FALSE], u$y[ok]); e <- rep(NA, Tt); e[ok] <- f$residuals; list(b = f$coefficients, e = e) })
+  E <- t(sapply(fits, `[[`, "e")); tt <- which(colSums(is.na(E)) == 0); E <- E - rowMeans(E[, tt])
+  sim <- t(replicate(B, {
+    s <- sample(tt, Tt - 1, replace = TRUE)
+    dXs <- lapply(dX, function(m) cbind(NA, m[, s])); Es <- cbind(NA, E[, s])
+    Xb <- lapply(seq_along(Xs), function(k) cbind(Xs[[k]][, 1], Xs[[k]][, 1] + t(apply(dXs[[k]][, -1], 1, cumsum))))
+    dYb <- matrix(0, N, Tt)
+    for (t in 2:Tt) for (i in 1:N) { sp <- spec[i, ]; z <- 1
+      for (j in seq_len(sp[1])) z <- c(z, if (t - j >= 2) dYb[i, t - j] else 0)
+      for (k in seq_along(Xs)) for (j in c(0:sp[2], -seq_len(sp[3]))) { tj <- t - j; z <- c(z, if (tj >= 2 && tj <= Tt) dXs[[k]][i, tj] else 0) }
+      dYb[i, t] <- sum(fits[[i]]$b * z) + Es[i, t] }
+    Yb <- Y[, 1] + t(apply(dYb, 1, cumsum)); Yb[, 1] <- Y[, 1]
+    west_stats(Yb, Xb, spec) }))
+  c(Gt = mean(sim[, 1] <= obs[1]), Ga = mean(sim[, 2] <= obs[2]))
+}
+blocks <- function(n, b) { st <- sample(n, ceiling(n / b), TRUE); unlist(lapply(st, function(s0) ((s0 - 1 + 0:(b - 1)) %% n) + 1))[1:n] }
+null_panel <- function() { py <- blocks(Tt - 1, 3); px <- blocks(Tt - 1, 3)
+  cum <- function(v, p) cbind(L[[v]][, 1], L[[v]][, 1] + t(apply(D[[v]][, p, drop = FALSE], 1, cumsum)))
+  list(Y = cum("y", py), Xs = lapply(xv, function(v) cum(v, px))) }
+
+R <- 400; B <- 199
+RNGkind("L'Ecuyer-CMRG"); set.seed(20261220)                   # reproducible streams across two cores
+pv <- do.call(rbind, parallel::mclapply(seq_len(R), function(r) { s <- null_panel()
+  c(AIC = west_p(s$Y, s$Xs, aic_spec(s$Y, s$Xs), B), fixed = west_p(s$Y, s$Xs, matrix(c(1, 1, 0), N, 3, byrow = TRUE), B)) },
+  mc.cores = 2, mc.set.seed = TRUE))
+out <- data.frame(procedure = c("AIC by country", "AIC by country", "p=1, dx lags 0-1, no leads", "p=1, dx lags 0-1, no leads"),
+                  stat = rep(c("Gt", "Ga"), 2), size05 = colMeans(pv <= 0.05), size10 = colMeans(pv <= 0.10), R = R, B = B, row.names = NULL)
+print(out); write.csv(out, file.path(root, "output/tables/R_T6g_westerlund_size.csv"), row.names = FALSE)
 }))
 
 cat("\nAll steps completed. Tables in output/tables, figures in output/figures.\n")
