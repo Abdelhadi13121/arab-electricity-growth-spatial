@@ -8,7 +8,7 @@ Replication files for Benmammar A, Benghalem A, "Electricity consumption and eco
 Rscript run_all.R
 ```
 
-R >= 4.3 with `MASS`, `numDeriv`, `jsonlite`, `readxl`, `plm`, `ggplot2` and `sf`. The full run takes about 30 minutes on two cores. It writes the clean panels to `data/clean/`, the weight matrices to `weights/`, every table to `output/tables/` and Figures 1-4 to `output/figures/`.
+R >= 4.3 with `MASS`, `numDeriv`, `jsonlite`, `readxl`, `plm`, `ggplot2` and `sf`. The full run takes about 45 minutes on two cores. It writes the clean panels to `data/clean/`, the weight matrices to `weights/`, every table to `output/tables/` and Figures 1-4 to `output/figures/`.
 
 ## Data
 

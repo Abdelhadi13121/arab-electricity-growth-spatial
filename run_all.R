@@ -7,7 +7,7 @@
 # Input:  data/  (raw downloads, see README.md)
 # Output: data/clean/, weights/, output/tables/, output/figures/
 # Requires R >= 4.3 with MASS, numDeriv, jsonlite, readxl, plm, ggplot2, sf.
-# Runs in about 30 minutes on two cores (bootstrap and Monte Carlo steps).
+# Runs in about 45 minutes on two cores (bootstrap and Monte Carlo steps).
 # =============================================================================
 a <- commandArgs(FALSE); f <- sub("--file=", "", a[grep("--file=", a)])
 root <- if (length(f)) normalizePath(dirname(f)) else getwd()
@@ -1149,6 +1149,231 @@ out <- do.call(rbind, lapply(specs, function(s) {
 }))
 print(cbind(out[1], round(out[-1], 3)))
 write.csv(out, file.path(root, "output/tables/R_T7c_robustness_wildboot.csv"), row.names = FALSE)
+}))
+
+# ============================== 12. Westerlund error-correction tests and block Monte Carlo (Table 3) ==============================
+section("12. Westerlund error-correction tests and block Monte Carlo (Table 3)", local({
+# =============================================================================
+# 19_revision_coint_extra.R — further cointegration checks (revision, Dec 2026)
+#   A. Westerlund (2007) error-correction tests, group-mean statistics Gt and
+#      Ga, with the sieve bootstrap that Westerlund (2007, Sect. 4) proposes
+#      for cross-sectionally dependent panels: the null model (no error
+#      correction) is fitted unit by unit, its residuals and the regressors'
+#      differences are resampled by whole years, so the cross-country
+#      correlation within a year is kept, and Δy is rebuilt recursively.
+#   B. The residual-CIPS Monte Carlo of script 17 with moving blocks of years
+#      (lengths 3 and 5) in place of single years, so that short-run serial
+#      dependence in Δy and Δx is kept under the null.
+# =============================================================================
+ids <- jsonlite::fromJSON(file.path(root, "data/clean/sample_config.json"))$ids$A18
+W <- row_std(readRDS(file.path(root, "weights/weights.rds"))$A18$contig[ids, ids])
+d <- read.csv(file.path(root, "data/clean/panel_A18_rev.csv"))
+d <- panel_sort(d[d$year >= 1990 & d$year <= 2024, ], ids); N <- length(ids); yrs <- 1990:2024; Tt <- length(yrs)
+xv <- c("k", "l", "e")
+mat <- function(v) matrix(d[[v]], N, Tt)
+L <- lapply(c(y = "y", k = "k", l = "l", e = "e"), mat); D <- lapply(L, function(m) m[, -1] - m[, -Tt])
+od <- file.path(root, "output/tables")
+
+# ---- A. Westerlund (2007) Gt and Ga with sieve bootstrap ----------------------
+lag_m <- function(m, j) if (j == 0) m else cbind(matrix(NA, nrow(m), j), m[, 1:(ncol(m) - j), drop = FALSE])
+lead_m <- function(m, j) if (j == 0) m else cbind(m[, (j + 1):ncol(m), drop = FALSE], matrix(NA, nrow(m), j))
+shift <- function(m, j) if (j >= 0) lag_m(m, j) else lead_m(m, -j)
+lrv <- function(u, M) { u <- u - mean(u); n <- length(u); g0 <- sum(u^2) / n
+  g0 + 2 * sum(sapply(seq_len(M), function(j) (1 - j / (M + 1)) * sum(u[-(1:j)] * u[1:(n - j)]) / n)) }
+# design for unit i; sp = c(p, q, ld): p lags of Δy, Δx lags 0..q and leads 1..ld; ecm = include y_{t-1}, x_{t-1}
+unit_design <- function(i, Y, Xs, sp, ecm = TRUE) {
+  dY <- Y - lag_m(Y, 1); dX <- lapply(Xs, function(m) m - lag_m(m, 1))
+  Z <- cbind(1, if (ecm) cbind(lag_m(Y, 1)[i, ], sapply(Xs, function(m) lag_m(m, 1)[i, ])),
+             if (sp[1] > 0) sapply(seq_len(sp[1]), function(j) lag_m(dY, j)[i, ]),
+             do.call(cbind, lapply(dX, function(m) sapply(c(0:sp[2], -seq_len(sp[3])), function(j) shift(m, j)[i, ]))))
+  list(y = dY[i, ], Z = Z)
+}
+west_stats <- function(Y, Xs, spec) {
+  M <- floor(4 * (ncol(Y) / 100)^(2 / 9))
+  res <- t(sapply(seq_len(nrow(Y)), function(i) {
+    u <- unit_design(i, Y, Xs, spec[i, ]); ok <- complete.cases(cbind(u$y, u$Z)); y <- u$y[ok]; Z <- u$Z[ok, ]
+    fit <- lm.fit(Z, y); e <- fit$residuals; s2 <- sum(e^2) / (length(y) - ncol(Z))
+    V <- s2 * chol2inv(qr.R(fit$qr)); a <- fit$coefficients[2]
+    a1 <- sqrt(lrv(e, M)) / sqrt(lrv(y, M))                     # alpha_i(1) = omega_u / omega_y
+    c(Gt = a / sqrt(V[2, 2]), Ga = length(y) * a / a1)
+  }))
+  colMeans(res)
+}
+# lag/lead choice by AIC for each unit (common sample), p, q, ld in {0, 1}
+aic_spec <- function(Y, Xs) {
+  grid <- expand.grid(p = 0:1, q = 0:1, ld = 0:1)
+  t(sapply(seq_len(nrow(Y)), function(i) {
+    keep <- 4:(ncol(Y) - 1)
+    aic <- apply(grid, 1, function(sp) { u <- unit_design(i, Y, Xs, sp); y <- u$y[keep]; Z <- u$Z[keep, ]
+      e <- lm.fit(Z, y)$residuals; length(y) * log(sum(e^2) / length(y)) + 2 * ncol(Z) })
+    unlist(grid[which.min(aic), ]) }))
+}
+west_boot <- function(spec, label, B = 999, seed = 2028) {
+  Xs <- L[xv]; obs <- west_stats(L$y, Xs, spec)
+  dX <- lapply(Xs, function(m) m - lag_m(m, 1))
+  fits <- lapply(seq_len(N), function(i) {                     # null model: no error-correction terms
+    u <- unit_design(i, L$y, Xs, spec[i, ], ecm = FALSE); ok <- complete.cases(cbind(u$y, u$Z))
+    f <- lm.fit(u$Z[ok, , drop = FALSE], u$y[ok]); e <- rep(NA, Tt); e[ok] <- f$residuals; list(b = f$coefficients, e = e) })
+  E <- t(sapply(fits, `[[`, "e")); tt <- which(colSums(is.na(E)) == 0)
+  E <- E - rowMeans(E[, tt]); set.seed(seed)
+  sim <- t(replicate(B, {
+    s <- sample(tt, Tt - 1, replace = TRUE)                    # whole years, jointly for e and Δx
+    dXs <- lapply(dX, function(m) cbind(NA, m[, s])); Es <- cbind(NA, E[, s])
+    Xb <- lapply(seq_along(Xs), function(k) cbind(Xs[[k]][, 1], Xs[[k]][, 1] + t(apply(dXs[[k]][, -1], 1, cumsum))))
+    dYb <- matrix(0, N, Tt)
+    for (t in 2:Tt) for (i in 1:N) {
+      sp <- spec[i, ]; z <- 1
+      for (j in seq_len(sp[1])) z <- c(z, if (t - j >= 2) dYb[i, t - j] else 0)
+      for (k in seq_along(Xs)) for (j in c(0:sp[2], -seq_len(sp[3]))) { tj <- t - j
+        z <- c(z, if (tj >= 2 && tj <= Tt) dXs[[k]][i, tj] else 0) }
+      dYb[i, t] <- sum(fits[[i]]$b * z) + Es[i, t]
+    }
+    Yb <- L$y[, 1] + t(apply(dYb, 1, cumsum)); Yb[, 1] <- L$y[, 1]
+    west_stats(Yb, Xb, spec)
+  }))
+  data.frame(spec = label, stat = names(obs), value = obs,
+             cv10 = apply(sim, 2, quantile, .10), cv05 = apply(sim, 2, quantile, .05),
+             p_boot = sapply(1:2, function(j) mean(sim[, j] <= obs[j])), B = B, row.names = NULL)
+}
+fixed <- function(p, q, ld) matrix(c(p, q, ld), N, 3, byrow = TRUE)
+sa <- aic_spec(L$y, L[xv]); print(table(apply(sa, 1, paste, collapse = "")))
+wt <- rbind(west_boot(sa, "AIC by country (lags, leads 0-1)"),
+            west_boot(fixed(1, 1, 0), "p=1, dx lags 0-1, no leads"), west_boot(fixed(1, 1, 1), "p=1, dx lags 0-1, 1 lead"),
+            west_boot(fixed(1, 0, 0), "p=1, dx lag 0, no leads"), west_boot(fixed(0, 0, 0), "p=0, dx lag 0, no leads"))
+print(wt); write.csv(wt, file.path(od, "R_T6d_westerlund.csv"), row.names = FALSE)
+
+# ---- B. residual-CIPS Monte Carlo with moving blocks of years ------------------
+stats <- function(dd) {
+  dd$ly <- dd$y                                                  # sp_fit's dependent variable is ly
+  m <- sp_fit(dd, W, ids, "SDM", xvars = xv)
+  c1 <- cipstest(pdata.frame(data.frame(id = dd$id, year = dd$year, u = m$resid), index = c("id", "year"))$u, lags = 1, type = "none", model = "cmg")
+  cc <- pcce(y ~ k + l + e, data = pdata.frame(dd, index = c("id", "year")), model = "mg")
+  r2 <- data.frame(id = index(cc)[[1]], year = index(cc)[[2]], u = as.numeric(residuals(cc)))
+  c2 <- cipstest(pdata.frame(r2, index = c("id", "year"))$u, lags = 1, type = "none", model = "cmg")
+  c(SDM_FE = unname(c1$statistic), CCE_MG = unname(c2$statistic))
+}
+obs <- suppressWarnings(stats(d))
+rebuild <- function(py, px) {
+  s <- d
+  cum <- function(v, p) as.vector(cbind(L[[v]][, 1], L[[v]][, 1] + t(apply(D[[v]][, p, drop = FALSE], 1, cumsum))))
+  s$y <- cum("y", py); for (v in xv) s[[v]] <- cum(v, px); s
+}
+blocks <- function(n, b) { st <- sample(n, ceiling(n / b), TRUE)       # circular moving blocks
+  unlist(lapply(st, function(s0) ((s0 - 1 + 0:(b - 1)) %% n) + 1))[1:n] }
+R <- 499; mc <- list()
+for (b in c(3, 5)) {
+  set.seed(20261219 + b)
+  sim <- t(replicate(R, tryCatch(suppressWarnings(stats(rebuild(blocks(Tt - 1, b), blocks(Tt - 1, b)))),
+                                 error = function(e) c(SDM_FE = NA, CCE_MG = NA))))
+  sim <- sim[complete.cases(sim), ]
+  mc[[length(mc) + 1]] <- data.frame(test = c("CIPS on SDM-FE levels residuals", "CIPS on CCE-MG levels residuals"),
+    block = b, stat = obs, cv10 = apply(sim, 2, quantile, .10), cv05 = apply(sim, 2, quantile, .05),
+    p_mc = sapply(1:2, function(j) mean(sim[, j] <= obs[j])), reps = nrow(sim), row.names = NULL)
+}
+mc <- do.call(rbind, mc); print(mc)
+write.csv(mc, file.path(od, "R_T6e_cointegration_mc_blocks.csv"), row.names = FALSE)
+}))
+
+# ============================== 13. Break-test checks: bootstrap critical values, clustered sup-Wald ==============================
+section("13. Break-test checks: bootstrap critical values, clustered sup-Wald", local({
+# =============================================================================
+# 20_revision_break_check.R — checks on the sup-LR break test (revision, Dec 2026)
+#   1. Re-runs the scan and the fixed-regressor wild bootstrap of script 14
+#      (Hansen 2000): data are generated under the no-break SDM with
+#      Rademacher weights by country, and every draw repeats the full search
+#      over 1996-2019 (15% trimming of 1991-2024). Saves bootstrap critical
+#      values.
+#   2. Country-clustered sup-Wald test of the same two break terms, with the
+#      same bootstrap, as a heteroskedasticity-robust counterpart: the Gaussian
+#      LR assumes one error variance for all countries and years.
+#   3. Residual dispersion by year under the no-break model.
+# =============================================================================
+Wl <- readRDS(file.path(root, "weights/weights.rds")); od <- file.path(root, "output/tables")
+ids <- jsonlite::fromJSON(file.path(root, "data/clean/sample_config.json"))$ids$A18
+raw <- read.csv(file.path(root, "data/clean/panel_A18_rev.csv"))
+gx <- c("dk", "dl", "de"); g <- growth_panel(raw, ids); Bc <- Wl$A18$contig[ids, ids]
+
+N <- length(ids); W <- row_std(Bc); ev <- Re(eigen(W, only.values = TRUE)$values)
+sdm_ll <- function(yt, Xt, Wyt) { lo <- 1 / min(ev) + 1e-4; hi <- 1 - 1e-4; n <- length(yt); Tt <- n / N
+  conc <- function(rho) { ys <- yt - rho * Wyt; b <- qr.coef(qr(Xt), ys); r <- ys - Xt %*% b
+    -n / 2 * log(2 * pi * sum(r^2) / n) - n / 2 + Tt * sum(log(1 - rho * ev)) }
+  optimize(conc, c(lo, hi), maximum = TRUE)$objective }
+X0 <- make_design(g, W, gx, TRUE, N); Xt0 <- apply(X0, 2, demean, N = N, effect = "individual")
+cand <- 1996:2019
+post_cols <- function(y0) { p <- as.numeric(g$year >= y0); X <- cbind(g$de * p, splag(g$de * p, W, N))
+  apply(X, 2, demean, N = N, effect = "individual") }
+PC <- lapply(cand, post_cols)
+cl <- match(g$id, ids)                                        # country of each row
+scan_lr <- function(yt) { Wyt <- demean(splag(yt, W, N), N, "individual"); l0 <- sdm_ll(yt, Xt0, Wyt)
+  sapply(PC, function(pc) 2 * (sdm_ll(yt, cbind(Xt0, pc), Wyt) - l0)) }
+scan_wald <- function(yt) {                                   # rho from the no-break fit, cluster-robust Wald
+  Wyt <- demean(splag(yt, W, N), N, "individual"); rho <- sdm_light(yt, Xt0, Wyt, W, N, ev)$rho; ys <- yt - rho * Wyt
+  sapply(PC, function(pc) { X <- cbind(Xt0, pc); XtXi <- solve(crossprod(X)); b <- XtXi %*% crossprod(X, ys)
+    u <- as.vector(ys - X %*% b); S <- rowsum(X * u, cl); V <- XtXi %*% crossprod(S) %*% XtXi * N / (N - 1)
+    j <- ncol(X) - 1:0; as.numeric(t(b[j]) %*% solve(V[j, j], b[j])) }) }
+
+yt0 <- demean(g$ly, N, "individual"); lr <- scan_lr(yt0); wd <- scan_wald(yt0)
+f0 <- sdm_light(yt0, Xt0, demean(splag(yt0, W, N), N, "individual"), W, N, ev)
+u <- matrix(yt0 - f0$rho * demean(splag(yt0, W, N), N, "individual") - Xt0 %*% f0$b, N)
+fit <- matrix(Xt0 %*% f0$b, N); Sinv <- solve(diag(N) - f0$rho * W)
+set.seed(11)                                                  # same draws as script 14
+bt <- t(replicate(499, { s <- sample(c(-1, 1), N, TRUE); ys <- demean(as.vector(Sinv %*% (fit + u * s)), N, "individual")
+  c(LR = max(scan_lr(ys)), Wald = max(scan_wald(ys))) }))
+out <- data.frame(test = c("sup-LR (Gaussian likelihood)", "sup-Wald (country-clustered)"),
+                  stat = c(max(lr), max(wd)), year = cand[c(which.max(lr), which.max(wd))],
+                  cv90 = apply(bt, 2, quantile, .90), cv95 = apply(bt, 2, quantile, .95), cv99 = apply(bt, 2, quantile, .99),
+                  p_boot = c(mean(bt[, 1] >= max(lr)), mean(bt[, 2] >= max(wd))), B = nrow(bt), row.names = NULL)
+print(out); write.csv(out, file.path(od, "R_T8c_break_check.csv"), row.names = FALSE)
+write.csv(data.frame(year = cand, LR = lr, Wald_cluster = wd), file.path(od, "R_T8d_break_scan_both.csv"), row.names = FALSE)
+yrs <- sort(unique(g$year))
+disp <- data.frame(year = yrs, resid_sd = apply(u, 2, sd), max_abs = apply(abs(u), 2, max),
+                   country_max = ids[apply(abs(u), 2, which.max)])
+print(disp); write.csv(disp, file.path(od, "R_T8e_resid_by_year.csv"), row.names = FALSE)
+}))
+
+# ============================== 14. Growth-rate SDM with error-correction terms (Table S9) ==============================
+section("14. Growth-rate SDM with error-correction terms (Table S9)", local({
+# =============================================================================
+# 21_revision_ecm_check.R — growth-rate SDM with error-correction terms
+#   The Westerlund (2007) tests (script 19) reject no cointegration for some
+#   lag choices. If some countries are cointegrated, the growth-rate model
+#   omits an error-correction term. This script adds one and re-estimates
+#   the electricity effects:
+#     (a) lagged residual of country-by-country levels regressions
+#         y = a_i + b_i'(k, l, e) (heterogeneous long run);
+#     (b) unrestricted form: lagged levels y, k, l, e as extra regressors.
+#   Effects: ML (delta-method simulation) and wild-cluster bootstrap CIs.
+# =============================================================================
+Wl <- readRDS(file.path(root, "weights/weights.rds")); od <- file.path(root, "output/tables")
+ids <- jsonlite::fromJSON(file.path(root, "data/clean/sample_config.json"))$ids$A18
+raw <- read.csv(file.path(root, "data/clean/panel_A18_rev.csv"))
+raw <- panel_sort(raw[raw$year >= 1990 & raw$year <= 2024 & raw$id %in% ids, ], ids)
+W <- row_std(Wl$A18$contig[ids, ids])
+
+# country-specific long-run residuals and lagged levels
+raw$ect <- NA
+for (i in ids) { r <- raw$id == i; raw$ect[r] <- residuals(lm(y ~ k + l + e, data = raw[r, ])) }
+lagv <- function(v) ave(raw[[v]], raw$id, FUN = function(z) c(NA, z[-length(z)]))
+for (v in c("ect", "y", "k", "l", "e")) raw[[paste0(v, "_1")]] <- lagv(v)
+g <- growth_panel(raw, ids)
+
+specs <- list("Baseline growth-rate SDM-FE" = c("dk", "dl", "de"),
+              "+ lagged country-specific ECT" = c("dk", "dl", "de", "ect_1"),
+              "+ lagged levels of y, k, l, e" = c("dk", "dl", "de", "y_1", "k_1", "l_1", "e_1"))
+out <- do.call(rbind, lapply(names(specs), function(nm) {
+  xv <- specs[[nm]]
+  m <- sp_fit(g, W, ids, "SDM", xvars = xv); im <- sp_impacts(m, xvars = xv, R = 2000); im <- im[im$var == "de", ]
+  wb <- wild_boot(g, W, ids, xv, B = 999)$summary
+  adj <- if ("ect_1" %in% xv) "ect_1" else if ("y_1" %in% xv) "y_1" else NA
+  se <- sqrt(diag(m$vcov))
+  data.frame(spec = nm, rho = m$coef["rho"], direct = im$est[1], p_dir = im$p[1], indirect = im$est[2], p_ind = im$p[2],
+             total = im$est[3], p_tot = im$p[3],
+             tot_boot_lo = wb$ci_lo[wb$term == "total"], tot_boot_hi = wb$ci_hi[wb$term == "total"],
+             ind_boot_p = wb$p_sym[wb$term == "indirect"],
+             adj_coef = if (is.na(adj)) NA else m$coef[adj], adj_p = if (is.na(adj)) NA else 2 * pnorm(-abs(m$coef[adj] / se[adj])),
+             row.names = NULL)
+}))
+print(out); write.csv(out, file.path(od, "R_T6f_ecm_check.csv"), row.names = FALSE)
 }))
 
 cat("\nAll steps completed. Tables in output/tables, figures in output/figures.\n")
